@@ -109,8 +109,8 @@ fi
 
 say "Telling GitHub where to publish (these are addresses, not passwords)"
 gh variable set AZURE_LOCATION --repo "$repo" --body "$LOCATION"
-gh variable set AZURE_TENANT_ID --repo "$repo" --body "$tenant"
-gh variable set AZURE_SUBSCRIPTION_ID --repo "$repo" --body "$subscription"
+gh secret set AZURE_TENANT_ID --repo "$repo" --body "$tenant"
+gh secret set AZURE_SUBSCRIPTION_ID --repo "$repo" --body "$subscription"
 gh variable set TF_STATE_ACCOUNT --repo "$repo" --body "$storage"
 gh variable set AZURE_CLIENT_ID --repo "$repo" --body "$client"
 
