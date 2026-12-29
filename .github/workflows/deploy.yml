@@ -103,6 +103,8 @@ jobs:
 
       - name: Create or change what is on Azure
         run: |
+          set -o pipefail
+          # Progress lines cut the account number short, so GitHub doesn't recognise it. sed hides it.
           # The event can only be connected to a function that is already there, so the very first run waits with it.
           published=false
           if app=$(terraform output -raw app 2>/dev/null) && [ -n "$app" ] &&
@@ -110,7 +112,7 @@ jobs:
             published=true
           fi
           echo "PUBLISHED=$published" >> "$GITHUB_ENV"
-          terraform apply -auto-approve -var "reader_published=$published"
+          terraform apply -auto-approve -var "reader_published=$published" | sed -uE 's|/subscriptions/[^/.]+|/subscriptions/hidden|g'
           echo "APP=$(terraform output -raw app)" >> "$GITHUB_ENV"
           echo "URL=$(terraform output -raw url)" >> "$GITHUB_ENV"
 
@@ -135,11 +137,12 @@ jobs:
       - name: Connect new files to the reader
         if: env.PUBLISHED == 'false'
         run: |
+          set -o pipefail
           for attempt in $(seq 20); do
             az functionapp function show --resource-group "$GROUP" --name "$APP" --function-name read_lecture --output none 2>/dev/null && break
             sleep 15
           done
-          terraform apply -auto-approve -var reader_published=true
+          terraform apply -auto-approve -var reader_published=true | sed -uE 's|/subscriptions/[^/.]+|/subscriptions/hidden|g'
           az functionapp config appsettings delete --resource-group "$GROUP" --name "$APP" --setting-names AzureWebJobsStorage --output none
 
       - name: Show the address
