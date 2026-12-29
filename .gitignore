@@ -1,0 +1,9 @@
+__pycache__/
+.pytest_cache/
+.venv/
+.terraform/
+*.tfplan
+*.tfstate*
+.python_packages/
+tests/azure/secrets/*
+!tests/azure/secrets/host.json

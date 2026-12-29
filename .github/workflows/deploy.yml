@@ -1,0 +1,146 @@
+name: Test and deploy
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch: # the "Run workflow" button
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+          cache: pip
+          cache-dependency-path: requirements*.txt
+
+      - name: Run the unit tests
+        run: |
+          pip install --quiet --requirement requirements-dev.txt
+          python -m pytest --quiet
+
+      - name: Put the app and its libraries together
+        run: |
+          bash build.sh package
+          cd package && zip --quiet --recurse-paths ../app.zip .
+
+      - name: Walk through the whole app in the real Functions software
+        env:
+          PACKAGE: ${{ github.workspace }}/package
+        run: |
+          docker compose --file tests/azure/compose.yml up --detach --quiet-pull
+          python tests/azure/walkthrough.py || { docker compose --file tests/azure/compose.yml logs --tail 60; exit 1; }
+
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+
+      - name: Check the Azure setup without touching Azure
+        working-directory: infra
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false
+          terraform validate
+          terraform test
+
+      - name: Keep the tested app for the next job
+        if: github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: app
+          path: app.zip
+          retention-days: 7
+
+  deploy:
+    needs: test
+    # Skipped until infra/setup.sh has connected this repository to Azure.
+    if: github.ref == 'refs/heads/main' && vars.AZURE_CLIENT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      id-token: write # lets this job prove to Azure which repository it is, instead of using a password
+    concurrency:
+      group: deploy # one at a time
+    env:
+      ARM_USE_OIDC: "true"
+      ARM_CLIENT_ID: ${{ vars.AZURE_CLIENT_ID }}
+      ARM_TENANT_ID: ${{ vars.AZURE_TENANT_ID }}
+      ARM_SUBSCRIPTION_ID: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      TF_IN_AUTOMATION: "true"
+      TF_INPUT: "false"
+      TF_VAR_location: ${{ vars.AZURE_LOCATION }}
+      TF_VAR_code_hash: ${{ vars.CODE_HASH }}
+      GROUP: recap
+    defaults:
+      run:
+        working-directory: infra
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/download-artifact@v8
+        with:
+          name: app
+      - uses: azure/login@v3
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - uses: hashicorp/setup-terraform@v4
+        with:
+          terraform_version: 1.17.3
+          terraform_wrapper: false
+
+      - name: Connect to Terraform's records
+        env:
+          STATE_ACCOUNT: ${{ vars.TF_STATE_ACCOUNT }}
+        run: terraform init -backend-config="storage_account_name=$STATE_ACCOUNT"
+
+      - name: Create or change what is on Azure
+        run: |
+          # The event can only be connected to a function that is already there, so the very first run waits with it.
+          published=false
+          if app=$(terraform output -raw app 2>/dev/null) && [ -n "$app" ] &&
+            az functionapp function show --resource-group "$GROUP" --name "$app" --function-name read_lecture --output none 2>/dev/null; then
+            published=true
+          fi
+          echo "PUBLISHED=$published" >> "$GITHUB_ENV"
+          terraform apply -auto-approve -var "reader_published=$published"
+          echo "APP=$(terraform output -raw app)" >> "$GITHUB_ENV"
+          echo "URL=$(terraform output -raw url)" >> "$GITHUB_ENV"
+
+      - name: Remove the empty storage key that Terraform leaves behind
+        # A known bug: https://github.com/hashicorp/terraform-provider-azurerm/issues/29149
+        run: az functionapp config appsettings delete --resource-group "$GROUP" --name "$APP" --setting-names AzureWebJobsStorage --output none
+
+      - name: Publish the app
+        run: |
+          for attempt in 1 2 3; do
+            az functionapp deployment source config-zip --resource-group "$GROUP" --name "$APP" --src ../app.zip --build-remote false --output none && exit 0
+            echo "Azure was not ready, trying again in a minute"
+            sleep 60
+          done
+          exit 1
+
+      - name: Open the live site
+        run: |
+          curl --fail --silent --show-error --retry 20 --retry-all-errors --retry-delay 10 "$URL/api/health"
+          curl --fail --silent --show-error "$URL/api/lectures" | jq --exit-status '.lectures | length == 2'
+
+      - name: Connect new files to the reader
+        if: env.PUBLISHED == 'false'
+        run: |
+          for attempt in $(seq 20); do
+            az functionapp function show --resource-group "$GROUP" --name "$APP" --function-name read_lecture --output none 2>/dev/null && break
+            sleep 15
+          done
+          terraform apply -auto-approve -var reader_published=true
+          az functionapp config appsettings delete --resource-group "$GROUP" --name "$APP" --setting-names AzureWebJobsStorage --output none
+
+      - name: Show the address
+        run: echo "Recap is live at $URL" >> "$GITHUB_STEP_SUMMARY"
